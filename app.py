@@ -1,225 +1,129 @@
+from io import BytesIO
 import streamlit as st
 import pandas as pd
-import re
-import unicodedata
-
-def normalize_columns_name(name):
-    name = unicodedata.normalize("NFKC",str(name))
-    name = name.replace("ي", "ی")
-    name = name.replace("ك", "ک")
-    name = name.replace("\u200c", " ")
-    name = name.replace("\u200f", "")
-    name = name.replace("\ufeff", "")
-
-    name = re.sub(r"\s+"," ",name).strip()
-    return name
 
 from src.load_data import load_data
-from src.validation import validate, normalize_column_name
+from src.validation import standardize_columns, validate
 from src.clean_data import clean_data
 from src.analyze import create_report, numeric_summary
-from src.visualization import (price_distribution, quantity_vs_price, top_values_bar)
+from src.visualization import main_overview_chart, quantity_distribution, category_donut, top_values_bar, quantity_vs_price
 from src.export_excel import export_excel
 from src.export_pdf import export_pdf
 
-
-# page configuration  
-
-st.set_page_config(
-    page_title="Smart Excel Reporter",
-    page_icon="📊",
-    layout="wide"
-)
-
+st.set_page_config(page_title="Smart Excel Reporter", page_icon="📊", layout="wide")
 st.title("📊 Smart Excel Reporter")
-st.caption("Upload, validate, clean, analyze and export your spreadsheet.")
+st.caption("هوشمندسازی ورود داده، پاک‌سازی، تحلیل و تهیه گزارش اکسل")
 
 
-#sidebar  -  file upload
+@st.cache_data(show_spinner=False, max_entries=5)
+def process_uploaded_file(file_bytes, filename, header_row):
+    """Cache the expensive data pipeline so Streamlit reruns do not repeat it."""
+    buffer = BytesIO(file_bytes)
+    buffer.name = filename
+    raw = load_data(buffer, header=header_row)
+    raw = standardize_columns(raw)
+    warnings = validate(raw)
+    cleaned, log = clean_data(raw)
+    report = create_report(cleaned)
+    return raw, cleaned, warnings, log, report
 
 
-
-uploaded_file = st.sidebar.file_uploader(
-    "Upload Excel or CSV",
-    type=["xlsx", "xls", "csv"]
-)
-
-header_row = st.sidebar.number_input(
-    "Header row (1-based)", min_value=1, value=1, step=1
-)
-
-
-# stop if no file uploaded
-
+uploaded_file = st.sidebar.file_uploader("بارگذاری فایل Excel یا CSV", type=["xlsx", "xls", "csv"])
+header_row = st.sidebar.number_input("شماره ردیف عنوان ستون‌ها", min_value=1, value=1, step=1)
 
 if uploaded_file is None:
-    st.info("Upload an Excel or CSV file from the sidebar to begin.")
+    st.info("برای شروع، فایل Excel یا CSV را از نوار کناری بارگذاری کنید.")
     st.stop()
 
-
-# 1-load data
+file_bytes = uploaded_file.getvalue()
 
 try:
-    raw_df = load_data(uploaded_file, header=int(header_row) - 1)
-    
-except Exception as exc:
-    st.error(f"Could not read the file: {exc}")
-    st.stop()
-
-if raw_df is None or raw_df.empty:
-    st.error("the uploaded file is empty")
-    st.stop()
-
-raw_df.columns = [normalize_column_name(col) for col in raw_df.columns]
-
-st.subheader("1. Raw data preview")
-st.write(f"Rows: {raw_df.shape[0]} | Columns: {raw_df.shape[1]}")
-st.dataframe(raw_df.head(100), use_container_width=True)
-
-
-# 2-data validation
-
-st.subheader("2. Data Validation")
-
-try:
-    errors = validate(raw_df)
-    if errors:
-        st.warning("Validation found issues. Review them before using the cleaned data.")
-        for error in errors:
-            st.write(f"- {error}")
-        st.stop()
-    else:
-        st.success("Required columns and basic validation checks passed.")
-
-except Exception as exc:
-    st.error(f"Data validation failed: {exc}")
-    st.write("Check the header row and exact names of the required columns.")
-    st.stop()
-
-
-# 3-data cleaning 
-
-st.subheader("3. Data Cleaning")
-
-try:
-    cleaned_df , cleaning_log = clean_data(raw_df)
-                                           
-except Exception as exc:
-    st.error(f"Data cleaning failed:{exc}")
-    st.stop()
-
-if cleaned_df is None or cleaned_df.empty:
-    st.error("no valid data remains after cleaning")
-    st.stop()
-
-for item in cleaning_log:
-    st.write(f"✔️{item}")
-
-st.dataframe(
-    cleaned_df.head(100),
-    use_container_width=True
-)
-
-# 4_ data analysis
-
-st.subheader("4. Data Analysis")
-
-try:
-    report = create_report(cleaned_df)
-
-except Exception as exc:
-    st.error(f"Analysis failed: {exc}")
-    st.stop()
-
-# 5_KPI Dashboard 
-
-st.subheader("5. Interactive Dashboard")
-
-col1,col2,col3,col4 = st.columns(4)
-
-col1.metric( "Total Sales", f"{report.get('total' ,0):,.0f}")
-
-col2.metric("Average Sales", f"{report.get('average', 0):,.2f}")
-
-col3.metric("Rows Analyzed", f"{report.get('row_count',0):,}")
-
-col4.metric("Total Quantity", f"{report.get('total_quantity',0):,.0f}")
-
-
-# 6_Data Visualization
-
-st.subheader("6. Data Visualization")
-
-chart_col1,chart_col2 = st.columns(2)
-
-with chart_col1:
-    st.plotly_chart( price_distribution(cleaned_df),use_container_width=True)
-
-with chart_col2:
-    st.plotly_chart( quantity_vs_price(cleaned_df),use_container_width=True)
-
-
-# 7-Categorical Analysis 
-
-categorical_column = cleaned_df.select_dtypes(
-    include=["object","string","category"]).columns.tolist()
-
-if categorical_column:
-    selected_category = st.selectbox("choose a category for analysi", categorical_column)
-
-    try:
-        st.plotly_chart(
-            top_values_bar(
-                cleaned_df,
-                selected_category
-            ),
-            use_container_width=True
+    with st.spinner("در حال پردازش و تحلیل فایل..."):
+        raw_df, cleaned_df, warnings, cleaning_log, report = process_uploaded_file(
+            file_bytes, uploaded_file.name, int(header_row) - 1
         )
+except Exception as exc:
+    st.error(f"پردازش فایل با خطا مواجه شد: {exc}")
+    st.stop()
 
-    except Exception as exc:
-        st.warning(f"could not build category chart: {exc}")
+if cleaned_df.empty:
+    st.error("پس از پاک‌سازی، داده قابل استفاده‌ای باقی نمانده است.")
+    st.stop()
 
+st.caption(f"{len(raw_df):,} ردیف ورودی | {len(cleaned_df):,} ردیف پس از پاک‌سازی")
 
-# 8_detailed analysis
+with st.expander("پیش‌نمایش داده خام", expanded=False):
+    st.dataframe(raw_df.head(100), use_container_width=True)
 
-with st.expander("Detailed Analysis Metric"):
+st.subheader("۱. اعتبارسنجی داده‌ها")
+if warnings:
+    for warning in warnings:
+        st.warning(warning)
+else:
+    st.success("بررسی اولیه ستون‌ها و داده‌ها انجام شد.")
+
+st.subheader("۲. پاک‌سازی داده‌ها")
+for item in cleaning_log:
+    st.write(f"✓ {item}")
+with st.expander("مشاهده پیش‌نمایش داده پاک‌سازی‌شده"):
+    st.dataframe(cleaned_df.head(100), use_container_width=True)
+
+st.subheader("۳. داشبورد مدیریتی")
+kpi_items = [
+    ("تعداد رکوردها", f"{report.get('row_count', 0):,}"),
+    ("تعداد ستون‌ها", f"{report.get('column_count', 0):,}"),
+    ("مجموع فروش", f"{report['total']:,.0f} ریال" if "total" in report else "قابل محاسبه نیست"),
+    ("میانگین مبلغ هر ردیف", f"{report['average']:,.0f} ریال" if "average" in report else "قابل محاسبه نیست"),
+    ("مجموع تعداد کالا", f"{report['total_quantity']:,.0f}" if "total_quantity" in report else "ناموجود"),
+    ("میانگین تعداد", f"{report['average_quantity']:,.1f}" if "average_quantity" in report else "ناموجود"),
+    ("تعداد کالاهای متمایز", f"{report['unique_products']:,}" if "unique_products" in report else "ناموجود"),
+    ("تعداد مشتریان متمایز", f"{report['unique_customers']:,}" if "unique_customers" in report else "ناموجود"),
+    ("تعداد فاکتورهای متمایز", f"{report['unique_invoices']:,}" if "unique_invoices" in report else "ناموجود"),
+    ("مقادیر خالی", f"{report.get('missing_values', 0):,}"),
+    ("ردیف‌های تکراری باقی‌مانده", f"{report.get('duplicate_count', 0):,}"),
+    ("ستون‌های عددی", f"{report.get('numeric_columns', 0):,}"),
+]
+for start in range(0, len(kpi_items), 4):
+    cols = st.columns(4)
+    for col, (label, value) in zip(cols, kpi_items[start:start + 4]):
+        col.metric(label, value)
+
+st.subheader("۴. تحلیل تصویری")
+chart_col1, chart_col2 = st.columns(2)
+with chart_col1:
+    st.plotly_chart(main_overview_chart(cleaned_df), use_container_width=True)
+with chart_col2:
+    st.plotly_chart(quantity_distribution(cleaned_df), use_container_width=True)
+
+categorical_columns = cleaned_df.select_dtypes(include=["object", "string", "category"]).columns.tolist()
+if categorical_columns:
+    chart_col3, chart_col4 = st.columns(2)
+    with chart_col3:
+        category_choice = st.selectbox("انتخاب ستون برای مشاهده سهم دسته‌ها", categorical_columns)
+        st.plotly_chart(category_donut(cleaned_df, category_choice), use_container_width=True)
+    with chart_col4:
+        ranking_col = st.selectbox("انتخاب ستون برای رتبه‌بندی پرتکرارترین مقادیر", categorical_columns, key="ranking_col")
+        st.plotly_chart(top_values_bar(cleaned_df, ranking_col), use_container_width=True)
+
+if "price" in cleaned_df.columns and "تعداد" in cleaned_df.columns:
+    with st.expander("تحلیل تکمیلی فروش"):
+        st.plotly_chart(quantity_vs_price(cleaned_df), use_container_width=True)
+
+with st.expander("جزئیات آماری"):
     st.json(report)
+    st.dataframe(numeric_summary(cleaned_df), use_container_width=True)
 
-    st.dataframe(
-        numeric_summary(cleaned_df),use_container_width=True
-    )
-
-
-# 9_export reports
-
-st.subheader("7. Download Reports")
-
+st.subheader("۵. دریافت گزارش‌ها")
 try:
-    excel_bytes = export_excel(
-        cleaned_df,
-        report,
-        cleaning_log
-    )
-
-    pdf_bytes = export_pdf(
-        report,
-        cleaning_log
-    )
-
+    excel_bytes = export_excel(cleaned_df, report, cleaning_log)
+    pdf_bytes = export_pdf(report, cleaning_log)
     download_col1, download_col2 = st.columns(2)
     with download_col1:
-        st.download_button("📥 Download Excel Report",data = excel_bytes,
-                           file_name="Excel_report.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                           use_container_width=True)
-
+        st.download_button("📥 دریافت گزارش Excel", data=excel_bytes, file_name="Smart_Excel_Report.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
     with download_col2:
-        st.download_button("📥 Download PDF Report", data = pdf_bytes,
-                           file_name="Excel Report.pdf",
-                           mime="application/pdf",
-                           use_container_width=True)
+        st.download_button("📥 دریافت گزارش PDF", data=pdf_bytes, file_name="Smart_Excel_Report.pdf",
+                           mime="application/pdf", use_container_width=True)
+    st.success("تحلیل با موفقیت انجام شد و گزارش‌ها آماده دریافت هستند.")
 except Exception as exc:
-    st.error(f"Report export failed: {exc}")
-else:
-    st.success("Analysis completed. Your reports are ready to download.")
-    
+    st.error(f"ساخت گزارش با خطا مواجه شد: {exc}")
